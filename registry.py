@@ -47,10 +47,14 @@ def init_db() -> None:  # Initialize the database and create both tables safely.
                 matching_time REAL,
                 execution_time REAL,
                 total_time REAL,
+                match_method TEXT,
                 created_at TEXT
             )
             """  # Define all columns for the runs table so every task run and its timings can be saved.
         )  # Finish running the CREATE TABLE command for runs.
+        run_columns = {row[1] for row in conn.execute("PRAGMA table_info(runs)").fetchall()}  # Check existing runs columns.
+        if "match_method" not in run_columns:  # If an older reagent.db exists without match_method, add it safely.
+            conn.execute("ALTER TABLE runs ADD COLUMN match_method TEXT")  # Add match_method column to existing runs table.
 # 2. Save a new agent row and return its new id.
 def save_agent(  # Define save_agent with all 6 agent fields as parameters.
     name,  # The agent's short name (or a dict if passed directly by another module).
@@ -133,6 +137,7 @@ def log_run(  # Save details and timing metrics for one task run in the runs tab
     matching_time: float,  # Seconds spent matching the task to existing agents.
     execution_time: float,  # Seconds spent running the agent on the task.
     total_time: float,  # Total seconds taken across all steps.
+    match_method: str = "",  # How the agent was chosen ("keyword", "llm", or "created").
 ) -> int:  # Return the auto-generated integer id of the newly logged run.
     """Insert one run record into the runs table and return the new run's id."""  # Explain what log_run does.
     init_db()  # Make sure both tables exist before inserting a run row.
@@ -143,11 +148,11 @@ def log_run(  # Save details and timing metrics for one task run in the runs tab
             """
             INSERT INTO runs (
                 task, was_reused, agent_id, agent_name,
-                creation_time, test_time, matching_time, execution_time, total_time, created_at
+                creation_time, test_time, matching_time, execution_time, total_time, match_method, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,  # SQL statement that inserts one new row into the runs table.
-            (  # Pack all 10 column values into a tuple matching the ? placeholders above.
+            (  # Pack all 11 column values into a tuple matching the ? placeholders above.
                 task,  # Store the task text.
                 was_reused_int,  # Store 1 if reused, 0 if newly created.
                 agent_id,  # Store the agent's id.
@@ -157,6 +162,7 @@ def log_run(  # Save details and timing metrics for one task run in the runs tab
                 float(matching_time),  # Store matching time as a float number.
                 float(execution_time),  # Store execution time as a float number.
                 float(total_time),  # Store total time as a float number.
+                str(match_method or ""),  # Store which matching path was used ("keyword", "llm", or "created").
                 created_at,  # Store the UTC timestamp when this run was logged.
             ),  # Finish building the values tuple.
         )  # Run the insert query and save the cursor so we can read the new id.

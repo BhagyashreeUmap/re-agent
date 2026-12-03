@@ -54,45 +54,74 @@ def run_task(task_text: str) -> dict | None:  # Run the complete ReAgent pipelin
     matching_time = 0.0  # Start matching_time at 0.0 in case the registry is empty and matching is skipped.
     matched_agent = None  # Will hold the matched agent dictionary if one fits the task.
     match_reason = ""  # Will store the LLM's short matching reason (stays "" if we create a new agent).
-    # Step 3 & 4: If agents exist, ask the LLM which agent id best fits and parse the reply.
-    if agents:  # Only ask the LLM to match when there is at least one saved agent.
-        agent_lines = [  # Build one readable summary line per agent for the matching prompt.
-            f"id: {ag['id']} | name: {ag['name']} | description: {ag.get('description', '')}"  # Exact requested line format.
-            for ag in agents  # Repeat for every agent dictionary in the database.
-        ]  # Finish building the list of formatted agent lines.
-        match_prompt = (  # Build the matching prompt with clear reuse rules and two-line output format.
-            "Here are the available agents:\n"  # Introduce the list of saved agents.
-            + "\n".join(agent_lines)  # Join all agent lines with newlines.
-            + f"\n\nTask: {task_text}\n\n"  # Include the user's task text.
-            + "Two tasks are the SAME KIND OF WORK if they ask for the same type of output "  # Explain when to reuse an agent.
-            + "(e.g., competitor research, pitch writing, summarization), even if the industry, "  # Give examples across industries.
-            + "company, or specific subject differs. Only reply 'none' if no agent does the same kind of work.\n\n"  # Prevent unnecessary new agents.
-            + "Reply in exactly this format on two lines:\n"  # Specify exact two-line reply format.
-            + "MATCH: <id or none>\n"  # First line gives the matching agent id or "none".
-            + "REASON: <one short sentence>"  # Second line gives a short explanation.
-        )  # Finish building the matching prompt string.
-        match_start = time.perf_counter()  # Start timer right before calling ask_llm for matching.
-        try:  # Wrap ask_llm() in try/except so API errors print a full traceback.
-            match_reply = ask_llm(match_prompt)  # Ask Gemini which agent id matches best.
-        except Exception as error:  # Catch any unexpected error inside ask_llm.
-            matching_time = time.perf_counter() - match_start  # Still measure elapsed time on failure.
-            print(f"[main] Failed during agent matching: {error}")  # Print a clear step label for debugging.
-            traceback.print_exc()  # Print the full traceback stack trace.
-            match_reply = "MATCH: none\nREASON: Matching failed."  # Fall back cleanly so we try creation.
-        else:  # Run this block when ask_llm returned without raising an exception.
-            matching_time = time.perf_counter() - match_start  # Measure how long the matching call took.
-        try:  # Wrap reply parsing and get_agent lookup in try/except so weird replies never crash.
-            valid_ids = {ag["id"] for ag in agents if "id" in ag}  # Collect all valid agent ids currently in the list.
-            matched_id, parsed_reason = _parse_matched_reply(match_reply, valid_ids)  # Parse both MATCH and REASON lines.
-            if matched_id is not None:  # Check if MATCH gave a valid existing agent id.
-                matched_agent = get_agent(matched_id)  # Fetch the fresh agent record from SQLite using get_agent.
-                if matched_agent is not None:  # Confirm the agent was found in the database.
-                    match_reason = parsed_reason  # Keep the LLM's reason string only when reusing a matched agent.
-        except Exception as error:  # Catch any parsing or lookup error.
-            print(f"[main] Failed while parsing match reply: {error}")  # Print a clear step label for debugging.
-            traceback.print_exc()  # Print the full traceback stack trace.
-            matched_agent = None  # Fall back to creation if parsing failed.
-            match_reason = ""  # Reset match_reason to empty string when falling back to creation.
+    match_method = "created"  # Track how the agent was chosen ("keyword", "llm", or "created").
+    # Step 3 & 4: If agents exist, first run a fast keyword pre-check, then fall back to the LLM matcher.
+    if agents:  # Only run matching when there is at least one saved agent.
+        keyword_start = time.perf_counter()  # Start timer for the fast keyword pre-check.
+        keyword_time = 0.0  # Will store how many seconds the keyword check took.
+        try:  # Wrap keyword matching in try/except so weird data falls back to the LLM matcher.
+            clean_task = "".join(ch if ch.isalnum() else " " for ch in task_text.lower())  # Replace punctuation with spaces.
+            task_words = {word for word in clean_task.split() if len(word) >= 4}  # Keep task words of length >= 4.
+            best_agent = None  # Track the agent with the largest keyword overlap.
+            best_shared = set()  # Track the shared words for the best-matching agent.
+            for ag in agents:  # Check every saved agent from list_agents().
+                agent_text = f"{ag.get('name', '')} {ag.get('description', '')}".lower()  # Combine name and description.
+                clean_agent = "".join(ch if ch.isalnum() else " " for ch in agent_text)  # Replace hyphens/punctuation with spaces.
+                agent_words = {word for word in clean_agent.split() if len(word) >= 4}  # Keep agent words of length >= 4.
+                shared_words = task_words & agent_words  # Find words that appear in both task_words and agent_words.
+                if len(shared_words) >= 2 and len(shared_words) > len(best_shared):  # Require at least 2 shared words.
+                    best_agent = ag  # Remember this agent because it has the most overlap so far.
+                    best_shared = shared_words  # Remember its shared words.
+            keyword_time = time.perf_counter() - keyword_start  # Measure elapsed time of the keyword pre-check.
+            if best_agent is not None:  # Check if the keyword pre-check found a strong match (>= 2 shared words).
+                matched_agent = best_agent  # Use the matched agent directly without calling the LLM.
+                matching_time = keyword_time  # Record only the keyword pre-check elapsed time.
+                match_reason = f"keyword overlap: {', '.join(sorted(best_shared))}"  # Record which words matched.
+                match_method = "keyword"  # Record that this agent was matched by the fast keyword pre-check.
+        except Exception as error:  # Catch any unexpected error during the keyword pre-check.
+            keyword_time = time.perf_counter() - keyword_start  # Record elapsed time before the error.
+            print(f"[main] Failed during keyword pre-check: {error}")  # Print a clear step label for debugging.
+            traceback.print_exc()  # Print the full traceback and fall back to the LLM matcher.
+            matched_agent = None  # Ensure we fall back to the LLM matcher.
+        if matched_agent is None:  # Only call the LLM matcher if the keyword pre-check found no match.
+            agent_lines = [  # Build one readable summary line per agent for the matching prompt.
+                f"id: {ag['id']} | name: {ag['name']} | description: {ag.get('description', '')}"  # Exact requested line format.
+                for ag in agents  # Repeat for every agent dictionary in the database.
+            ]  # Finish building the list of formatted agent lines.
+            match_prompt = (  # Build the matching prompt with clear reuse rules and two-line output format.
+                "Here are the available agents:\n"  # Introduce the list of saved agents.
+                + "\n".join(agent_lines)  # Join all agent lines with newlines.
+                + f"\n\nTask: {task_text}\n\n"  # Include the user's task text.
+                + "Two tasks are the SAME KIND OF WORK if they ask for the same type of output "  # Explain when to reuse an agent.
+                + "(e.g., competitor research, pitch writing, summarization), even if the industry, "  # Give examples across industries.
+                + "company, or specific subject differs. Only reply 'none' if no agent does the same kind of work.\n\n"  # Prevent unnecessary new agents.
+                + "Reply in exactly this format on two lines:\n"  # Specify exact two-line reply format.
+                + "MATCH: <id or none>\n"  # First line gives the matching agent id or "none".
+                + "REASON: <one short sentence>"  # Second line gives a short explanation.
+            )  # Finish building the matching prompt string.
+            match_start = time.perf_counter()  # Start timer right before calling ask_llm for matching.
+            try:  # Wrap ask_llm() in try/except so API errors print a full traceback.
+                match_reply = ask_llm(match_prompt)  # Ask Gemini which agent id matches best.
+            except Exception as error:  # Catch any unexpected error inside ask_llm.
+                matching_time = keyword_time + (time.perf_counter() - match_start)  # Measure total matching time on failure.
+                print(f"[main] Failed during agent matching: {error}")  # Print a clear step label for debugging.
+                traceback.print_exc()  # Print the full traceback stack trace.
+                match_reply = "MATCH: none\nREASON: Matching failed."  # Fall back cleanly so we try creation.
+            else:  # Run this block when ask_llm returned without raising an exception.
+                matching_time = keyword_time + (time.perf_counter() - match_start)  # Measure keyword + LLM matching time.
+            try:  # Wrap reply parsing and get_agent lookup in try/except so weird replies never crash.
+                valid_ids = {ag["id"] for ag in agents if "id" in ag}  # Collect all valid agent ids currently in the list.
+                matched_id, parsed_reason = _parse_matched_reply(match_reply, valid_ids)  # Parse both MATCH and REASON lines.
+                if matched_id is not None:  # Check if MATCH gave a valid existing agent id.
+                    matched_agent = get_agent(matched_id)  # Fetch the fresh agent record from SQLite using get_agent.
+                    if matched_agent is not None:  # Confirm the agent was found in the database.
+                        match_reason = parsed_reason  # Keep the LLM's reason string only when reusing a matched agent.
+                        match_method = "llm"  # Record that this agent was matched by the LLM fallback matcher.
+            except Exception as error:  # Catch any parsing or lookup error.
+                print(f"[main] Failed while parsing match reply: {error}")  # Print a clear step label for debugging.
+                traceback.print_exc()  # Print the full traceback stack trace.
+                matched_agent = None  # Fall back to creation if parsing failed.
+                match_reason = ""  # Reset match_reason to empty string when falling back to creation.
     # Step 5: If we found a matching agent, reuse and run it.
     if matched_agent is not None:  # Check if an existing agent matched the task.
         was_reused = True  # Mark that we reused an existing agent instead of creating a new one.
@@ -103,6 +132,7 @@ def run_task(task_text: str) -> dict | None:  # Run the complete ReAgent pipelin
     else:  # Handle the case where no existing agent matched or the registry was empty.
         was_reused = False  # Mark that a brand-new agent was created.
         match_reason = ""  # Store an empty string when a brand-new agent is created.
+        match_method = "created"  # Record that no match succeeded and a new agent was created.
         try:  # Wrap create_agent() in try/except so any unexpected error prints a full traceback.
             agent, timings = create_agent(task_text)  # Generate, test, and save a new agent via factory.py.
         except Exception as error:  # Catch any unexpected exception inside create_agent.
@@ -143,6 +173,7 @@ def run_task(task_text: str) -> dict | None:  # Run the complete ReAgent pipelin
             matching_time=matching_time,  # Store the agent matching time in seconds.
             execution_time=execution_time,  # Store the task execution time in seconds.
             total_time=total_time,  # Store the sum of all four timings in seconds.
+            match_method=match_method,  # Store how the agent was selected ("keyword", "llm", or "created").
         )  # Finish logging this run in reagent.db.
     except Exception as error:  # Catch any error while saving the run log.
         print(f"[main] Failed during log_run: {error}")  # Print a clear label explaining which step failed.
@@ -151,6 +182,7 @@ def run_task(task_text: str) -> dict | None:  # Run the complete ReAgent pipelin
     return {  # Return all requested output fields and timings in one dictionary.
         "answer": answer,  # The agent's plain text reply to task_text.
         "was_reused": was_reused,  # True if an existing agent was reused, False if newly created.
+        "match_method": match_method,  # How the agent was chosen ("keyword", "llm", or "created").
         "match_reason": match_reason,  # Short explanation from the matcher (or empty string if newly created).
         "agent_name": agent["name"],  # The name of the agent that answered the task.
         "creation_time": creation_time,  # Seconds spent designing the agent (0 if reused).
@@ -161,7 +193,7 @@ def run_task(task_text: str) -> dict | None:  # Run the complete ReAgent pipelin
         "total_time": total_time,  # Sum of creation_time, test_time, matching_time, and execution_time.
     }  # Finish building the result dictionary.
 # Compare overhead timings between an older run and a newer run.
-def compare_runs(older_run: dict, newer_run: dict) -> dict[str, float]:  # Compare two run dicts from list_runs().
+def compare_runs(older_run: dict, newer_run: dict) -> dict:  # Compare two run dicts from list_runs().
     """Compare overhead timings between an older run and a newer run, rounded to 2 decimals."""  # Docstring.
     older_creation = float(older_run.get("creation_time") or 0.0)  # Read older creation_time safely as a float.
     older_test = float(older_run.get("test_time") or 0.0)  # Read older test_time safely as a float.
@@ -174,12 +206,14 @@ def compare_runs(older_run: dict, newer_run: dict) -> dict[str, float]:  # Compa
     creation_test_saved = (older_creation + older_test) - (newer_creation + newer_test)  # Time saved by skipping create+test.
     matching_added = newer_matching - older_matching  # Extra time spent matching in the newer run.
     net_overhead_saved = older_overhead - newer_overhead  # Net overhead seconds saved overall.
-    return {  # Return all comparison values rounded to 2 decimal places.
+    return {  # Return all comparison values rounded to 2 decimal places plus both match methods.
         "creation_test_saved": round(creation_test_saved, 2),  # Creation + test seconds saved, rounded to 2 decimals.
         "matching_added": round(matching_added, 2),  # Matching seconds added, rounded to 2 decimals.
         "net_overhead_saved": round(net_overhead_saved, 2),  # Net overhead seconds saved, rounded to 2 decimals.
         "older_overhead": round(older_overhead, 2),  # Older run's total overhead, rounded to 2 decimals.
         "newer_overhead": round(newer_overhead, 2),  # Newer run's total overhead, rounded to 2 decimals.
+        "older_match_method": older_run.get("match_method") or "",  # How the older run chose its agent.
+        "newer_match_method": newer_run.get("match_method") or "",  # How the newer run chose its agent.
     }  # Finish returning the comparison dictionary.
 # Standalone terminal entry point for running main.py directly.
 if __name__ == "__main__":  # Only execute this block when running `python main.py` directly.
@@ -189,6 +223,7 @@ if __name__ == "__main__":  # Only execute this block when running `python main.
     if result is not None:  # Check that run_task succeeded and returned a result dictionary.
         print("\n--- Result ---")  # Print a header before displaying the summary.
         print(f"was_reused    : {result['was_reused']}")  # Show whether an existing agent was reused.
+        print(f"match_method : {result['match_method']}")  # Show how the agent was chosen ("keyword", "llm", or "created").
         print(f"match_reason : {result['match_reason']}")  # Show why the matcher picked this agent (blank if created new).
         print(f"agent_name    : {result['agent_name']}")  # Show the name of the agent that handled the task.
         print(f"answer        : {result['answer'][:200]}")  # Show the first 200 characters of the agent's answer.
