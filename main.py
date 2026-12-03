@@ -1,108 +1,142 @@
-import json  # Import json so we can read saved agents from registry.json.
-import os  # Import os so we can build the path to registry.json.
-import sys  # Import sys so we can read task text passed via command-line arguments (sys.argv).
-import time  # Import time so we can measure how long agent matching takes.
-from factory import create_agent  # Import create_agent from factory.py to build new agents when needed.
-from llm import ask_llm  # Import ask_llm from llm.py to ask Gemini which agent fits the task.
-from runner import run_agent  # Import run_agent from runner.py to execute the chosen agent on the task.
-# Define default settings and paths used by main.py.
-REGISTRY_FILE = os.path.join(os.path.dirname(__file__), "registry.json")  # Path to registry.json in this folder.
-DEFAULT_TASK = (  # Hardcoded fallback task used when no task is provided in sys.argv.
-    "Summarize this text in 3 short bullet points: "  # Provide a clear sample instruction.
-    "Python is popular because it is easy to read, has many useful libraries, "  # First fact in the sample text.
-    "and works well for automation, web apps, and AI projects."  # Second fact in the sample text.
-)  # Finish defining the default test task string.
-# Helper function to load all saved agents from registry.py (if present) or registry.json.
-def load_agents() -> list[dict]:  # Define a helper that returns a list of all saved agent dictionaries.
-    """Load all saved agents from registry.py if available, otherwise from registry.json."""  # Explain what load_agents does.
-    try:  # Check if a separate registry.py module exists in the project.
-        import registry  # Try importing the optional registry module.
-        for fn_name in ("load_agents", "get_all_agents", "list_agents", "get_agents"):  # Check common loader function names.
-            load_fn = getattr(registry, fn_name, None)  # Look up the loader function on registry.py.
-            if callable(load_fn):  # Verify the attribute exists and is a function.
-                loaded = load_fn()  # Call the registry loader function to get saved agents.
-                return loaded if isinstance(loaded, list) else []  # Ensure we always return a list.
-    except ImportError:  # Handle the case where registry.py has not been created yet.
-        pass  # Fall back to reading registry.json below.
-    if not os.path.exists(REGISTRY_FILE):  # Check if registry.json exists yet.
-        return []  # Return an empty list when no agents have been saved yet.
-    try:  # Try reading and parsing registry.json safely.
-        with open(REGISTRY_FILE, "r", encoding="utf-8") as file:  # Open registry.json for reading.
-            data = json.load(file)  # Parse the JSON contents into a Python object.
-            return data if isinstance(data, list) else []  # Return the list of agents, or empty list if format differs.
-    except (OSError, json.JSONDecodeError) as error:  # Catch file read or invalid JSON errors gracefully.
-        print(f"[main] Warning: could not load registry.json ({error}). Starting with empty list.")  # Print debug warning.
-        return []  # Return an empty list so the program can keep running.
-# Helper function to get a consistent ID string for an agent dictionary.
-def get_agent_id(agent: dict) -> str:  # Return the agent's id field if present, otherwise its name.
-    """Return the unique identifier for an agent dictionary."""  # Explain what get_agent_id does.
-    return str(agent.get("id") or agent.get("name") or "").strip()  # Prefer 'id', fall back to 'name'.
-# Helper function to match a task against existing agents using ask_llm.
-def find_matching_agent(task_text: str, agents: list[dict]) -> tuple[dict | None, float]:  # Return (matched_agent, matching_time).
-    """Ask ask_llm which agent id fits task_text (or none) and return (agent_or_none, elapsed_seconds)."""  # Document helper.
-    if not agents:  # Check if the registry is currently empty.
-        return None, 0.0  # Skip calling the LLM when there are no agents to match against.
-    lines = []  # Create a list to hold one formatted description line per agent.
-    agents_by_id = {}  # Map lowercase agent IDs back to their agent dictionaries for quick lookup.
-    for agent in agents:  # Loop through every saved agent in the registry.
-        agent_id = get_agent_id(agent)  # Get this agent's ID string.
-        description = str(agent.get("description", "")).strip()  # Get this agent's description text.
-        if agent_id:  # Only include agents that have a valid ID or name.
-            agents_by_id[agent_id.lower()] = agent  # Save the agent under its lowercase ID for case-insensitive matching.
-            lines.append(f"- id: {agent_id} | description: {description}")  # Format the agent line for the LLM prompt.
-    if not agents_by_id:  # Check if no valid agents with IDs were found.
-        return None, 0.0  # Return no match and zero matching time.
-    match_prompt = (  # Build the prompt asking Gemini to pick the best agent ID or say 'none'.
-        "Which agent id fits this task, or none?\n"  # Ask the exact matching question.
-        "Reply with ONLY the matching agent id, or the single word 'none'.\n\n"  # Restrict output format for reliable parsing.
-        f"Task: {task_text}\n\n"  # Include the user's task.
-        "Available agents:\n" + "\n".join(lines)  # Include all agent IDs and descriptions.
-    )  # Finish building the matching prompt.
-    start_time = time.perf_counter()  # Record the start time before calling ask_llm.
-    raw_choice = ask_llm(match_prompt)  # Ask Gemini which agent ID fits best.
-    matching_time = time.perf_counter() - start_time  # Measure how many seconds matching took.
-    cleaned_choice = raw_choice.strip().strip("`\"'.").lower()  # Clean whitespace, quotes, and punctuation from the reply.
-    if cleaned_choice == "none" or not cleaned_choice:  # Check if Gemini said no existing agent fits.
-        return None, matching_time  # Return None so main() knows to create a new agent.
-    if cleaned_choice in agents_by_id:  # Check for an exact match with one of the agent IDs.
-        return agents_by_id[cleaned_choice], matching_time  # Return the matched agent and matching time.
-    for agent_id_lower, agent in agents_by_id.items():  # Check if Gemini included the ID inside a short sentence.
-        if agent_id_lower in cleaned_choice:  # Look for the agent ID inside the cleaned response text.
-            return agent, matching_time  # Return the matching agent and matching time.
-    return None, matching_time  # Default to no match if the reply did not clearly identify any saved agent.
-# Main entry point for terminal testing.
-def main() -> None:  # Run the full flow: read task, match or create agent, run it, and print timings.
-    """Read task from sys.argv or default, match or create an agent, run it, and print timings."""  # Document main().
-    cli_task = " ".join(sys.argv[1:]).strip()  # Join any command-line arguments after main.py into one task string.
-    task_text = cli_task if cli_task else DEFAULT_TASK  # Use the command-line task if given, otherwise use DEFAULT_TASK.
-    print(f"Task: {task_text}\n")  # Display the task being tested.
-    agents = load_agents()  # Load all saved agents from the registry.
-    print(f"Loaded {len(agents)} agent(s) from registry.")  # Show how many existing agents were found.
-    matched_agent, matching_time = find_matching_agent(task_text, agents)  # Ask ask_llm if any existing agent fits the task.
+import json  # Import json in case we want to format or inspect dictionary data as JSON.
+import sys  # Import sys so we can read a task passed in sys.argv[1] from the terminal.
+import time  # Import time so we can measure matching and execution durations in seconds.
+import traceback  # Import traceback so we can print full error details if any step fails.
+from factory import create_agent  # Import create_agent from factory.py to build a new agent when needed.
+from llm import ask_llm  # Import ask_llm from llm.py to ask Gemini which saved agent fits the task.
+from registry import get_agent, init_db, list_agents, record_use  # Import database helpers from registry.py.
+from runner import run_agent  # Import run_agent from runner.py to run an agent on the task.
+# Define the default task used when no task is provided on the command line.
+DEFAULT_TASK = "Research competitors for a food delivery startup"  # Sample task for quick terminal testing.
+# Helper function to safely parse an agent id (or "none") from the LLM's matching reply.
+def _parse_matched_id(reply_text: str, valid_ids: set[int]) -> int | None:  # Return a matching integer id, or None.
+    """Extract an integer agent id from reply_text if it exists in valid_ids, else return None."""  # Docstring.
+    if not isinstance(reply_text, str):  # Make sure the reply is text before inspecting it.
+        return None  # Treat non-text replies as no match.
+    cleaned = reply_text.strip().strip("`\"'.,").lower()  # Remove extra spaces, quotes, and punctuation.
+    if not cleaned or "none" in cleaned or cleaned.startswith("[llm error]") or cleaned == "[empty response]":  # No match cases.
+        return None  # Return None when the LLM said none or failed.
+    if cleaned.isdigit():  # Check if the cleaned reply is purely digits like "3".
+        candidate = int(cleaned)  # Convert the digit string into an integer id.
+        return candidate if candidate in valid_ids else None  # Accept the id only if it exists in valid_ids.
+    digits_only = "".join(ch if ch.isdigit() else " " for ch in cleaned).split()  # Pull any integer tokens from text.
+    for token in digits_only:  # Check each extracted number in order.
+        candidate = int(token)  # Convert the token into an integer id.
+        if candidate in valid_ids:  # Confirm this id actually exists in our database list.
+            return candidate  # Return the first valid matching agent id.
+    return None  # Return None if no valid agent id was found in the reply.
+# Main workflow function: initialize DB, match or create an agent, run it, record usage, and return results.
+def run_task(task_text: str) -> dict | None:  # Run the complete ReAgent pipeline for one task string.
+    """Match an existing agent or create a new one, run it on task_text, record usage, and return result + timings."""  # Docstring.
+    # Step 1: Initialize the SQLite database safely.
+    try:  # Wrap init_db() in try/except so database setup errors print a full traceback.
+        init_db()  # Create the agents table in reagent.db if it does not exist yet.
+    except Exception as error:  # Catch any unexpected database initialization failure.
+        print(f"[main] Failed during init_db: {error}")  # Print a clear step label for debugging.
+        traceback.print_exc()  # Print the full traceback stack trace.
+        return None  # Stop cleanly because we cannot continue without the database.
+    # Step 2: Load all saved agents from the database.
+    try:  # Wrap list_agents() in try/except so read errors print a full traceback.
+        agents = list_agents()  # Fetch all existing agents as a list of dictionaries.
+    except Exception as error:  # Catch any database read failure.
+        print(f"[main] Failed during list_agents: {error}")  # Print a clear step label for debugging.
+        traceback.print_exc()  # Print the full traceback stack trace.
+        return None  # Stop cleanly if we cannot read the registry.
+    matching_time = 0.0  # Start matching_time at 0.0 in case the registry is empty and matching is skipped.
+    matched_agent = None  # Will hold the matched agent dictionary if one fits the task.
+    # Step 3 & 4: If agents exist, ask the LLM which agent id best fits and parse the reply.
+    if agents:  # Only ask the LLM to match when there is at least one saved agent.
+        agent_lines = [  # Build one readable summary line per agent for the matching prompt.
+            f"id: {ag['id']} | name: {ag['name']} | description: {ag.get('description', '')}"  # Exact requested line format.
+            for ag in agents  # Repeat for every agent dictionary in the database.
+        ]  # Finish building the list of formatted agent lines.
+        match_prompt = (  # Build the matching prompt asking Gemini to pick an id or say "none".
+            "Here are the available agents:\n"  # Introduce the list of saved agents.
+            + "\n".join(agent_lines)  # Join all agent lines with newlines.
+            + f"\n\nTask: {task_text}\n\n"  # Include the user's task text.
+            + "Which agent id best fits this task? Reply with ONLY the id number, or the word none."  # Exact question.
+        )  # Finish building the matching prompt string.
+        match_start = time.perf_counter()  # Start timer right before calling ask_llm for matching.
+        try:  # Wrap ask_llm() in try/except so API errors print a full traceback.
+            match_reply = ask_llm(match_prompt)  # Ask Gemini which agent id matches best.
+        except Exception as error:  # Catch any unexpected error inside ask_llm.
+            matching_time = time.perf_counter() - match_start  # Still measure elapsed time on failure.
+            print(f"[main] Failed during agent matching: {error}")  # Print a clear step label for debugging.
+            traceback.print_exc()  # Print the full traceback stack trace.
+            match_reply = "none"  # Fall back to "none" so we can attempt creation or report cleanly.
+        else:  # Run this block when ask_llm returned without raising an exception.
+            matching_time = time.perf_counter() - match_start  # Measure how long the matching call took.
+        try:  # Wrap reply parsing and get_agent lookup in try/except for safety.
+            valid_ids = {ag["id"] for ag in agents if "id" in ag}  # Collect all valid agent ids currently in the list.
+            matched_id = _parse_matched_id(match_reply, valid_ids)  # Parse the LLM reply into a valid id or None.
+            if matched_id is not None:  # Check if the LLM returned a valid existing agent id.
+                matched_agent = get_agent(matched_id)  # Fetch the fresh agent record from SQLite using get_agent.
+        except Exception as error:  # Catch any parsing or lookup error.
+            print(f"[main] Failed while parsing match reply: {error}")  # Print a clear step label for debugging.
+            traceback.print_exc()  # Print the full traceback stack trace.
+            matched_agent = None  # Treat as no match if parsing failed.
+    # Step 5: If we found a matching agent, reuse and run it.
     if matched_agent is not None:  # Check if an existing agent matched the task.
-        agent = matched_agent  # Use the matched agent from the registry.
-        creation_time = 0.0  # No new agent was created, so creation time is 0.0 seconds.
-        test_time = 0.0  # Existing agent was already tested when created, so test time is 0.0 seconds.
-        print(f"Matched existing agent: {get_agent_id(agent)}")  # Print which saved agent was selected.
-    else:  # Handle the case where no existing agent matched the task.
-        print("No matching agent found. Creating a new agent...")  # Inform the user that a new agent will be built.
-        created = create_agent(task_text)  # Generate, test, and save a new agent using factory.create_agent.
-        agent = created["agent"]  # Extract the newly created agent dictionary.
-        creation_time = created["creation_time"]  # Get how long agent creation took in seconds.
-        test_time = created["test_time"]  # Get how long agent verification testing took in seconds.
-        print(f"Created new agent: {get_agent_id(agent)}")  # Print the new agent's name/ID.
-    answer, execution_time = run_agent(agent, task_text)  # Run the selected or newly created agent on the task.
-    print("\n--- Agent Answer ---")  # Print a header before the agent's reply.
-    print(answer)  # Print the agent's plain text reply to the terminal.
-    print("\n--- Timings (seconds) ---")  # Print a header before the timing summary.
-    print(f"Matching : {matching_time:.2f}s")  # Print how long agent matching took.
-    print(f"Creation : {creation_time:.2f}s")  # Print how long agent creation took.
-    print(f"Testing  : {test_time:.2f}s")  # Print how long agent self-testing took.
-    print(f"Execution: {execution_time:.2f}s")  # Print how long running the task took.
-# Run main() when this file is executed directly from the terminal.
-if __name__ == "__main__":  # Check that main.py is being run directly, not imported by another file.
-    try:  # Catch unexpected errors so beginners get a clear message.
-        main()  # Run the terminal test workflow.
-    except Exception as error:  # Catch any unhandled exception raised during execution.
-        print(f"[main] Error: {error}")  # Print the error clearly to help with debugging.
-        sys.exit(1)  # Exit with status code 1 to indicate an error occurred.
+        was_reused = True  # Mark that we reused an existing agent instead of creating a new one.
+        creation_time = 0.0  # No creation happened, so creation_time is 0.
+        test_time = 0.0  # No self-test happened, so test_time is 0.
+        agent = matched_agent  # Set agent to the matched agent dictionary.
+    # Step 6: Otherwise (empty registry or no match), create a new agent first.
+    else:  # Handle the case where no existing agent matched or the registry was empty.
+        was_reused = False  # Mark that a brand-new agent was created.
+        try:  # Wrap create_agent() in try/except so any unexpected error prints a full traceback.
+            agent, timings = create_agent(task_text)  # Generate, test, and save a new agent via factory.py.
+        except Exception as error:  # Catch any unexpected exception inside create_agent.
+            print(f"[main] Failed during create_agent: {error}")  # Print a clear step label for debugging.
+            traceback.print_exc()  # Print the full traceback stack trace.
+            return None  # Stop cleanly because agent creation crashed.
+        if agent is None:  # Check if create_agent failed all retries and returned None.
+            print("creation failed")  # Print the exact failure message requested.
+            return None  # Return None since no working agent was created.
+        creation_time = timings.get("creation_time", 0.0)  # Pull creation_time from the timings dictionary.
+        test_time = timings.get("test_time", 0.0)  # Pull test_time from the timings dictionary.
+    # Run the chosen (reused or newly created) agent on the task and measure execution_time.
+    exec_start = time.perf_counter()  # Start a timer around run_agent as a backup in case of errors.
+    try:  # Wrap run_agent() in try/except so runtime errors print a full traceback.
+        answer, execution_time = run_agent(agent, task_text)  # Run the agent on task_text and get answer + seconds.
+    except Exception as error:  # Catch any crash during agent execution.
+        execution_time = time.perf_counter() - exec_start  # Measure elapsed time before the error happened.
+        print(f"[main] Failed during run_agent: {error}")  # Print a clear step label for debugging.
+        traceback.print_exc()  # Print the full traceback stack trace.
+        return None  # Stop cleanly because running the agent failed.
+    # Record this agent's usage in the SQLite registry.
+    try:  # Wrap record_use() in try/except so database update errors print a full traceback.
+        run_succeeded = bool(answer) and not answer.startswith("[LLM ERROR]") and answer != "[EMPTY RESPONSE]"  # Check reply health.
+        record_use(agent["id"], success=run_succeeded)  # Increment times_used and update reliability_score in reagent.db.
+    except Exception as error:  # Catch any database error while recording usage.
+        print(f"[main] Failed during record_use: {error}")  # Print a clear step label for debugging.
+        traceback.print_exc()  # Print the full traceback stack trace.
+    # Step 7: Compute total_time and return the complete result dictionary.
+    total_time = creation_time + test_time + matching_time + execution_time  # Sum all four timing values in seconds.
+    return {  # Return all requested output fields and timings in one dictionary.
+        "answer": answer,  # The agent's plain text reply to task_text.
+        "was_reused": was_reused,  # True if an existing agent was reused, False if newly created.
+        "agent_name": agent["name"],  # The name of the agent that answered the task.
+        "creation_time": creation_time,  # Seconds spent designing the agent (0 if reused).
+        "test_time": test_time,  # Seconds spent testing the new agent (0 if reused).
+        "matching_time": matching_time,  # Seconds spent matching against existing agents (0 if registry was empty).
+        "execution_time": execution_time,  # Seconds spent running the agent on task_text.
+        "total_time": total_time,  # Sum of creation_time, test_time, matching_time, and execution_time.
+    }  # Finish building the result dictionary.
+# Standalone terminal entry point for running main.py directly.
+if __name__ == "__main__":  # Only execute this block when running `python main.py` directly.
+    task = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_TASK  # Take task from sys.argv[1] if given, else use DEFAULT_TASK.
+    print(f"Task: {task}\n")  # Print the task being run.
+    result = run_task(task)  # Run the full ReAgent pipeline and collect the result dictionary.
+    if result is not None:  # Check that run_task succeeded and returned a result dictionary.
+        print("\n--- Result ---")  # Print a header before displaying the summary.
+        print(f"was_reused    : {result['was_reused']}")  # Show whether an existing agent was reused.
+        print(f"agent_name    : {result['agent_name']}")  # Show the name of the agent that handled the task.
+        print(f"answer        : {result['answer'][:200]}")  # Show the first 200 characters of the agent's answer.
+        print("\n--- Timings ---")  # Print a header before displaying the timing breakdown.
+        print(f"matching_time : {result['matching_time']:.2f}s")  # Show matching time formatted to 2 decimal places.
+        print(f"creation_time : {result['creation_time']:.2f}s")  # Show creation time formatted to 2 decimal places.
+        print(f"test_time     : {result['test_time']:.2f}s")  # Show test time formatted to 2 decimal places.
+        print(f"execution_time: {result['execution_time']:.2f}s")  # Show execution time formatted to 2 decimal places.
+        print(f"total_time    : {result['total_time']:.2f}s")  # Show total time formatted to 2 decimal places.
+    print("\n=== run complete ===")  # Always print the end marker when the run finishes.

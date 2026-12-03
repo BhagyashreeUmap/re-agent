@@ -1,6 +1,6 @@
 import time  # Import the time module to measure how long the AI takes to reply.
 from llm import ask_llm  # Import the ask_llm function from llm.py.
-
+print("=== runner.py started ===")
 
 def run_agent(agent, task_text: str) -> tuple[str, float]:  # Define run_agent taking an agent and task text, returning (answer, elapsed_seconds).
     """Run an agent on task_text and return (answer, elapsed_seconds)."""  # Describe what this function does.
