@@ -1,46 +1,207 @@
-# ReAgent: An agent registry that builds, verifies, and reuses agents.
+# ReAgent --- Build Once. Verify. Reuse.
 
-## The Problem
-Most AI workflows start from scratch every time a task is run. For repeated tasks, this wastes time and burns API calls by forcing the LLM to re-plan, re-prompt, and re-test the agent from zero every single time. 
+**ReAgent is an AI agent registry that creates, verifies, and reuses
+task-specific agents instead of rebuilding an AI workflow from scratch
+for every similar task.**
 
-## The Solution
-ReAgent is an agent registry that builds, verifies, and reuses agents. 
-1. You give it a task.
-2. It checks a local SQLite registry to see if an existing agent fits the task. 
-3. **If found:** It reuses the agent, skipping the creation and testing steps entirely.
-4. **If not found:** It creates a new agent, runs a verification test (a pre-defined dummy task) to ensure it works, and only saves it to the registry if the test passes.
+When a task arrives, ReAgent checks whether an existing agent can handle
+it. If one matches, its saved instructions are reused. Otherwise, Gemini
+creates a new agent, ReAgent tests it, and saves it only if verification
+passes.
 
-## How it works
-- **Backend:** Python + SQLite
-- **AI:** Google Gemini API (via the `google-genai` SDK)
-- **Frontend:** Streamlit (Dark Mode Dashboard)
-- **Verification:** Every new agent is tested on a dummy task before it is allowed into the registry.
-- **Matching Logic:** To find an existing agent, ReAgent uses a two-tier approach. First, it runs a fast keyword-overlap check. If that fails, it falls back to an LLM call to semantically match the task to an agent's description.
+## How It Works
 
-## Measured Impact (The Demo)
-When a new agent is created, the system spends time on "Creation" and "Testing". When a similar task is run later, ReAgent skips these steps entirely. 
+1.  **Match:** Search the SQLite registry for an agent suited to the
+    task.
+2.  **Reuse:** If a suitable agent is found, load its saved system
+    prompt and run the new task.
+3.  **Create:** If no suitable agent is found, ask Gemini to generate a
+    new agent definition.
+4.  **Verify:** Run the new agent against a predefined test. Retry the
+    creation/verification process up to two times if it fails.
+5.  **Save & Log:** Save verified agents and record each execution in
+    the run history.
 
-*Example from our logs:* 
-A cold run (new agent) had an overhead of **2.10s** (creation + testing). 
-A reuse run had an overhead of **0.92s** (the LLM matching call). 
-Net overhead saved in this example: **1.18s**. 
+``` mermaid
+flowchart TD
+    A[User submits a task] --> B[Search agent registry]
+    B --> C{Suitable agent found?}
+    C -->|Yes| D[Reuse saved agent]
+    C -->|No| E[Create new agent]
+    E --> F[Run verification test]
+    F --> G{Test passed?}
+    G -->|No| H[Retry or stop]
+    G -->|Yes| I[Save agent]
+    D --> J[Execute user task]
+    I --> J
+    J --> K[Record run metrics]
+    K --> L[Display result]
+```
 
-*(Note: Execution time varies with every live LLM call, so the exact total time savings will vary. The saving measured here is specifically the agent-creation and testing overhead).*
+## Example: Create Once, Reuse Later
 
-## How to run it locally
-1. Clone the repo:
-   `git clone https://github.com/BhagyashreeUmap/re-agent.git`
-2. Create a virtual environment and activate it.
-3. Install the dependencies:
-   `pip install -r requirements.txt`
-4. Create a `.env` file in the root directory with your API key:
-   `GEMINI_API_KEY=<paste your key here>`
-5. Run the Streamlit app:
-   `streamlit run app.py`
+**First task --- Create a new agent**
 
-*(Note: Ensure `logo.png` and `.streamlit/config.toml` are in the folder so the dark theme and logo render correctly).*
+> Research competitors for a food delivery startup.
 
-## Honest Limitations (Future Work)
-- Agents do not have a multi-step tool-use loop; execution is a single LLM call.
-- Automatic repair of failing agents is not implemented (reliability scores are tracked, but agents are not auto-healed).
-- The registry is local (SQLite); future work involves sharing registries between teams.
+No suitable agent is found, so ReAgent asks Gemini to create and verify
+one.
+
+  ---------------------------------------------------------------------------
+  Agent parameter                     Example
+  ----------------------------------- ---------------------------------------
+  Name                                `food-delivery-competitor-researcher`
+
+  Description                         Analyzes competitors, market gaps,
+                                      pricing strategies, and value
+                                      propositions
+
+  System prompt                       Reusable instructions for conducting
+                                      competitor research
+
+  Output format                       Structured competitor research
+  ---------------------------------------------------------------------------
+
+**Second task --- Reuse the existing agent**
+
+> Find competitors for a grocery delivery startup.
+
+ReAgent identifies the existing competitor-research agent and reuses its
+saved instructions.
+
+                              First task            Second task
+  --------------------------- --------------------- ----------------------
+  Agent                       Created               Reused
+  Creation and verification   Required              Skipped
+  Instructions                Generated and saved   Loaded from registry
+  Final answer                Fresh response        Fresh response
+
+**The task changes, but the verified agent is reused. ReAgent reuses
+instructions, not old answers.**
+
+*The agent name and description above are visible in the supplied
+registry screenshot. The other parameter descriptions explain what those
+stored fields are for; they are illustrative, not a dump of the exact
+saved prompt.*
+
+## Matching Strategy
+
+  -----------------------------------------------------------------------
+  Method                              How it works
+  ----------------------------------- -----------------------------------
+  Keyword matching                    First checks for significant word
+                                      overlap between the task and agent
+                                      descriptions.
+
+  Gemini semantic matching            If keyword matching finds no
+                                      suitable agent, Gemini checks
+                                      whether an existing agent can
+                                      perform the same kind of work, even
+                                      when the wording or industry
+                                      differs.
+  -----------------------------------------------------------------------
+
+## Dashboard
+
+### 1. Main Application Interface
+
+The main workspace brings together task input, generated answers, timing comparisons, the agent registry, and recent run history.
+
+![ReAgent Main Interface](screenshots/Interface.png)
+
+### 2. Agent Registry
+
+Displays registered agents, their descriptions, reliability scores, and usage counts. The registry currently shows **7 agent entries**.
+
+![ReAgent Agent Registry](screenshots/agent-registry.png)
+
+### 3. Run History
+
+Records executed tasks, whether agents were reused or created, matching methods, and execution timings. The dashboard shows **30 recorded runs**.
+
+![ReAgent Run History](screenshots/run-history.png)
+
+
+## Measured Impact
+
+ReAgent compares **preparation overhead** rather than only total
+execution time, because live LLM response times can vary.
+
+  Preparation overhead       Cold run    Reuse run
+  ---------------------- ------------ ------------
+  Creation + testing           2.10 s       0.00 s
+  Matching                     0.00 s       0.92 s
+  **Total overhead**       **2.10 s**   **0.92 s**
+
+**Net preparation overhead saved in this example: 1.18 seconds.**
+
+These are observed demonstration figures, not guaranteed savings for
+every task. Reuse still requires matching and a fresh LLM execution.
+
+## Tech Stack
+
+-   **Python 3.13** --- application logic
+-   **Google Gemini API (`google-genai`)** --- agent creation, semantic
+    matching, and task execution
+-   **SQLite** --- persistent agent registry and run history
+-   **Streamlit + Pandas** --- dashboard and data tables
+-   **Custom CSS** --- dashboard styling
+
+## Run Locally
+
+``` bash
+git clone https://github.com/BhagyashreeUmap/re-agent.git
+cd re-agent
+
+python -m venv venv
+venv\Scripts\activate        # Windows
+# macOS/Linux: source venv/bin/activate
+
+pip install -r requirements.txt
+```
+
+Create a `.env` file in the project root:
+
+``` env
+GEMINI_API_KEY=your_gemini_api_key
+```
+
+Start the application:
+
+``` bash
+streamlit run app.py
+```
+
+Keep `.env` out of GitHub. Make sure the project's required assets,
+including `logo.png` and `.streamlit/config.toml` if used by your app,
+remain in their expected locations.
+
+## Database
+
+ReAgent uses two SQLite tables:
+
+-   **`agents`** --- stores agent names, descriptions, system prompts,
+    output formats, test information, reliability scores, usage counts,
+    and creation dates.
+-   **`runs`** --- stores task details, reuse status, selected agent,
+    matching path, and creation, testing, matching, execution, and total
+    timings.
+
+## Limitations & Future Work
+
+-   Agents currently execute through a **single LLM call**; they do not
+    run multi-step external tools.
+-   Verification uses **predefined tests**, not AI-generated tests.
+-   Reliability is tracked, but agents are **not automatically
+    repaired**.
+-   The registry is stored locally in SQLite; it is not yet a shared
+    cloud registry.
+
+Future improvements could include automatic agent repair, generated
+verification tests, tool integration, and a shared registry.
+
+------------------------------------------------------------------------
+
+**ReAgent turns successful AI workflows into reusable capabilities.**
+
+*Built with Python, Gemini, SQLite, and Streamlit.*
